@@ -580,8 +580,10 @@ object Extensions {
 
       val fillIfAbsent = (groupBy.dataModel match {
         case DataModel.Entities =>
+          // the time column is optional for entities - it is the row time only when the query sets it
           Map(Constants.ReversalColumn -> Constants.ReversalColumn,
-              Constants.MutationTimeColumn -> Constants.MutationTimeColumn)
+              Constants.MutationTimeColumn -> Constants.MutationTimeColumn) ++
+            Option(query.timeColumn).map(Constants.TimeColumn -> _)
         case DataModel.Events => Map(Constants.TimeColumn -> timeColumn)
       })
 

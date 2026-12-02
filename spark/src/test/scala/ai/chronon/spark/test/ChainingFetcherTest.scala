@@ -395,4 +395,106 @@ class ChainingFetcherTest extends TestCase {
     assertTrue("all notifications carry the configured topic", notifications.forall(_.topic == topic))
     assertTrue("all notified writes succeeded", notifications.forall(_.writeSucceeded))
   }
+
+  /**
+    * A chained GroupBy whose parent join has an entity left side stores mutations. The fetcher reads
+    * the row time of a stored mutation from the value and its mutation time from the kv timestamp,
+    * so the chained stream has to keep the two apart: windows and time-ordered aggregations follow
+    * the row time, as they do in the batch upload.
+    */
+  def testChainingEntityLeftStoresRowTime(): Unit = {
+    val namespace = "chaining_entity_left"
+    val endDs = "2021-04-18"
+    val parentJoin = generateMutationData(namespace, Accuracy.TEMPORAL)
+
+    // Inquiries a user made about a listing: created at `created_ts`, changed at `mutation_ts`.
+    val inquirySchema = StructType(
+      "listing_inquiries",
+      Array(StructField("user", LongType),
+            StructField("listing", LongType),
+            StructField("created_ts", LongType),
+            StructField("ds", StringType))
+    )
+    val inquiryMutationSchema = StructType(
+      "listing_inquiries_mutations",
+      Array(
+        StructField("user", LongType),
+        StructField("listing", LongType),
+        StructField("created_ts", LongType),
+        StructField("mutation_ts", LongType),
+        StructField("is_before", BooleanType),
+        StructField("ds", StringType)
+      )
+    )
+    val snapshots = Seq("2021-04-15", "2021-04-16", "2021-04-17").map { ds =>
+      Row(12L, 123L, toTs("2021-04-15 08:00:00"), ds)
+    }.toList
+    // every mutation lands well after the row was created, so the two times cannot be confused
+    val createdAndMutated = Seq(
+      (12L, 59L, toTs("2021-04-18 09:00:00"), toTs("2021-04-18 09:30:00")),
+      (88L, 1L, toTs("2021-04-18 11:00:00"), toTs("2021-04-18 11:45:00")),
+      (68L, 123L, toTs("2021-04-18 12:00:00"), toTs("2021-04-18 13:15:00"))
+    )
+    val mutations = createdAndMutated.map {
+      case (user, listing, createdTs, mutationTs) => Row(user, listing, createdTs, mutationTs, false, endDs)
+    }.toList
+    TestUtils.makeDf(spark, inquirySchema, snapshots).save(s"$namespace.${inquirySchema.name}")
+    TestUtils.makeDf(spark, inquiryMutationSchema, mutations).save(s"$namespace.${inquiryMutationSchema.name}")
+
+    val startPartition = "2021-04-15"
+    // MockStreamBuilder reads the topic name as a table, so the topic is the mutation table itself.
+    parentJoin.setLeft(
+      Builders.Source.entities(
+        query = Builders.Query(selects = Builders.Selects("user", "listing", "created_ts"),
+                               startPartition = startPartition),
+        snapshotTable = s"$namespace.${inquirySchema.name}",
+        mutationTable = s"$namespace.${inquiryMutationSchema.name}",
+        mutationTopic = s"$namespace.${inquiryMutationSchema.name}"
+      ))
+    val chainingGroupBy = Builders.GroupBy(
+      sources = Seq(
+        Builders.Source.joinSource(
+          parentJoin,
+          Builders.Query(selects = Builders.Selects("user", "fetcher_parent_gb_rating_last"),
+                         startPartition = startPartition,
+                         timeColumn = "created_ts")
+        )),
+      keyColumns = Seq("user"),
+      aggregations = Seq(
+        Builders.Aggregation(operation = Operation.LAST_K,
+                             argMap = Map("k" -> "10"),
+                             inputColumn = "fetcher_parent_gb_rating_last",
+                             windows = Seq(new Window(7, TimeUnit.DAYS)))
+      ),
+      metaData = Builders.MetaData(name = "chaining_entity_left_gb", namespace = namespace),
+      accuracy = Accuracy.TEMPORAL
+    )
+
+    implicit val tableUtils: TableUtils = TableUtils(spark)
+    val kvStoreFunc = () => OnlineUtils.buildInMemoryKVStore("ChainingFetcherTest")
+    val store = kvStoreFunc()
+    // The chained stream fetches the parent join per mutation, so the parent GroupBy must be served first.
+    parentJoin.joinParts.toScala.foreach(jp =>
+      OnlineUtils.serve(tableUtils, store, kvStoreFunc, namespace, endDs, jp.groupBy, dropDsOnWrite = true))
+    OnlineUtils.serve(tableUtils, store, kvStoreFunc, namespace, endDs, chainingGroupBy)
+
+    val servingInfo =
+      new MockApi(kvStoreFunc, namespace).buildFetcher().getGroupByServingInfo(chainingGroupBy.metaData.name).get
+    val codec = servingInfo.mutationValueAvroCodec
+    val stored = store.database
+      .get(chainingGroupBy.streamingDataset)
+      .values()
+      .iterator()
+      .toScala
+      .flatMap(_.iterator)
+      .map {
+        case (millis, bytes) =>
+          val row = codec.decodeRow(bytes, millis, mutation = true)
+          (row.ts, row.mutationTs)
+      }
+      .toSet
+
+    val expected = createdAndMutated.map { case (_, _, createdTs, mutationTs) => (createdTs, mutationTs) }.toSet
+    assertEquals("stored (row time, mutation time) of each mutation", expected, stored)
+  }
 }
