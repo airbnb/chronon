@@ -397,14 +397,13 @@ class ChainingFetcherTest extends TestCase {
   }
 
   /**
-    * A chained GroupBy whose parent join has an entity left side stores mutations. The fetcher reads
-    * the row time of a stored mutation from the value and its mutation time from the kv timestamp,
-    * so the chained stream has to keep the two apart: windows and time-ordered aggregations follow
-    * the row time, as they do in the batch upload.
+    * Chaining join whose chained GroupBy sits on a parent join with an entity left side: the latest
+    * ratings of the listings a user inquired about in the last 7 days.
+    * Every inquiry is mutated some time after it is created, and user 12's two serving-day inquiries
+    * are mutated in the opposite order to the one they were created in, so an aggregation ordered by
+    * mutation time differs from one ordered by the row time (`created_ts`).
     */
-  def testChainingEntityLeftStoresRowTime(): Unit = {
-    val namespace = "chaining_entity_left"
-    val endDs = "2021-04-18"
+  def generateEntityLeftChainingJoinData(namespace: String, endDs: String): api.Join = {
     val parentJoin = generateMutationData(namespace, Accuracy.TEMPORAL)
 
     // Inquiries a user made about a listing: created at `created_ts`, changed at `mutation_ts`.
@@ -426,20 +425,30 @@ class ChainingFetcherTest extends TestCase {
         StructField("ds", StringType)
       )
     )
-    val snapshots = Seq("2021-04-15", "2021-04-16", "2021-04-17").map { ds =>
+    val inquirySnapshots = Seq("2021-04-15", "2021-04-16", "2021-04-17").map { ds =>
       Row(12L, 123L, toTs("2021-04-15 08:00:00"), ds)
     }.toList
-    // every mutation lands well after the row was created, so the two times cannot be confused
-    val createdAndMutated = Seq(
-      (12L, 59L, toTs("2021-04-18 09:00:00"), toTs("2021-04-18 09:30:00")),
-      (88L, 1L, toTs("2021-04-18 11:00:00"), toTs("2021-04-18 11:45:00")),
-      (68L, 123L, toTs("2021-04-18 12:00:00"), toTs("2021-04-18 13:15:00"))
+    val inquiryMutations = Seq(
+      Row(12L, 59L, toTs("2021-04-18 09:00:00"), toTs("2021-04-18 10:30:00"), false, endDs),
+      Row(12L, 1L, toTs("2021-04-18 10:00:00"), toTs("2021-04-18 10:10:00"), false, endDs),
+      Row(88L, 456L, toTs("2021-04-18 11:00:00"), toTs("2021-04-18 11:45:00"), false, endDs)
+    ).toList
+    TestUtils.makeDf(spark, inquirySchema, inquirySnapshots).save(s"$namespace.${inquirySchema.name}")
+    TestUtils.makeDf(spark, inquiryMutationSchema, inquiryMutations).save(s"$namespace.${inquiryMutationSchema.name}")
+
+    // User search listing event. Schema: user, listing, ts, ds
+    val searchSchema = StructType(
+      "user_search_listing_event",
+      Array(StructField("user", LongType),
+            StructField("listing", LongType),
+            StructField("ts", LongType),
+            StructField("ds", StringType))
     )
-    val mutations = createdAndMutated.map {
-      case (user, listing, createdTs, mutationTs) => Row(user, listing, createdTs, mutationTs, false, endDs)
-    }.toList
-    TestUtils.makeDf(spark, inquirySchema, snapshots).save(s"$namespace.${inquirySchema.name}")
-    TestUtils.makeDf(spark, inquiryMutationSchema, mutations).save(s"$namespace.${inquiryMutationSchema.name}")
+    val searchData = Seq(
+      Row(12L, 59L, toTs("2021-04-18 12:00:00"), endDs),
+      Row(88L, 1L, toTs("2021-04-18 13:00:00"), endDs)
+    ).toList
+    TestUtils.makeDf(spark, searchSchema, searchData).save(s"$namespace.${searchSchema.name}")
 
     val startPartition = "2021-04-15"
     // MockStreamBuilder reads the topic name as a table, so the topic is the mutation table itself.
@@ -470,31 +479,67 @@ class ChainingFetcherTest extends TestCase {
       accuracy = Accuracy.TEMPORAL
     )
 
+    val leftSource =
+      Builders.Source.events(
+        query = Builders.Query(selects = Builders.Selects("user", "listing", "ts"), startPartition = startPartition),
+        table = s"$namespace.${searchSchema.name}"
+      )
+    Builders.Join(
+      left = leftSource,
+      joinParts = Seq(Builders.JoinPart(groupBy = chainingGroupBy)),
+      metaData = Builders.MetaData(name = "chaining_entity_left_join", namespace = namespace, team = "chronon")
+    )
+  }
+
+  /**
+    * The fetcher reads the row time of a stored mutation from the value and its mutation time from
+    * the kv timestamp. The chained stream has to keep the two apart, so that what is served online
+    * is ordered and windowed by the row time, as the batch upload is.
+    *
+    * The expected rows are written out instead of taken from the offline join as in the tests above:
+    * the offline backfill of the chained GroupBy reads the left side's mutations without the parent
+    * join's columns, so it cannot compute the serving day.
+    */
+  def testFetchChainingEntityLeft(): Unit = {
+    val namespace = "chaining_entity_left"
+    val endDs = "2021-04-18"
+    val chainingJoinConf = generateEntityLeftChainingJoinData(namespace, endDs)
+    val chainingGroupBy = chainingJoinConf.joinParts.get(0).groupBy
+    assertTrue(chainingGroupBy.sources.get(0).getJoinSource.getJoin.getLeft.isSetEntities)
+
+    implicit val executionContext: ExecutionContext = ExecutionContext.fromExecutor(Executors.newFixedThreadPool(1))
     implicit val tableUtils: TableUtils = TableUtils(spark)
     val kvStoreFunc = () => OnlineUtils.buildInMemoryKVStore("ChainingFetcherTest")
-    val store = kvStoreFunc()
+    val inMemoryKvStore = kvStoreFunc()
+    val mockApi = new MockApi(kvStoreFunc, namespace)
     // The chained stream fetches the parent join per mutation, so the parent GroupBy must be served first.
+    val parentJoin = chainingGroupBy.streamingSource.get.getJoinSource.getJoin
     parentJoin.joinParts.toScala.foreach(jp =>
-      OnlineUtils.serve(tableUtils, store, kvStoreFunc, namespace, endDs, jp.groupBy, dropDsOnWrite = true))
-    OnlineUtils.serve(tableUtils, store, kvStoreFunc, namespace, endDs, chainingGroupBy)
+      OnlineUtils.serve(tableUtils, inMemoryKvStore, kvStoreFunc, namespace, endDs, jp.groupBy, dropDsOnWrite = true))
+    OnlineUtils.serve(tableUtils, inMemoryKvStore, kvStoreFunc, namespace, endDs, chainingGroupBy)
+    new MetadataStore(inMemoryKvStore, timeoutMillis = 10000).putJoinConf(chainingJoinConf)
 
-    val servingInfo =
-      new MockApi(kvStoreFunc, namespace).buildFetcher().getGroupByServingInfo(chainingGroupBy.metaData.name).get
-    val codec = servingInfo.mutationValueAvroCodec
-    val stored = store.database
-      .get(chainingGroupBy.streamingDataset)
-      .values()
-      .iterator()
-      .toScala
-      .flatMap(_.iterator)
-      .map {
-        case (millis, bytes) =>
-          val row = codec.decodeRow(bytes, millis, mutation = true)
-          (row.ts, row.mutationTs)
+    // Ratings of the inquired listings, latest inquiry first. Listing 123 (rating 8) comes from the
+    // batch upload. On the serving day user 12 inquired about listing 59 (rating 6) and then about
+    // listing 1 (rating 4), but the inquiry about listing 59 was mutated last.
+    val expected: Map[Long, Seq[Int]] = Map(
+      12L -> Seq(4, 6, 8),
+      88L -> Seq(10)
+    )
+    val requests = Seq(
+      Request(chainingJoinConf.metaData.nameToFilePath, Map("user" -> Long.box(12L)), Some(toTs("2021-04-18 12:00:00"))),
+      Request(chainingJoinConf.metaData.nameToFilePath, Map("user" -> Long.box(88L)), Some(toTs("2021-04-18 13:00:00")))
+    )
+    val feature = "chaining_entity_left_gb_fetcher_parent_gb_rating_last_last10_7d"
+    val fetched: Map[Long, Seq[Int]] = FetcherTestUtil
+      .joinResponses(spark, requests.toArray, mockApi)
+      ._1
+      .map { response =>
+        val ratings = response.values.get(feature).asInstanceOf[java.util.List[Integer]]
+        response.request.keys("user").asInstanceOf[Long] -> ratings.toScala.map(_.intValue()).toSeq
       }
-      .toSet
+      .toMap
 
-    val expected = createdAndMutated.map { case (_, _, createdTs, mutationTs) => (createdTs, mutationTs) }.toSet
-    assertEquals("stored (row time, mutation time) of each mutation", expected, stored)
+    assertEquals(expected, fetched)
   }
 }
