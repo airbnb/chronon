@@ -17,6 +17,7 @@
 package ai.chronon.spark.test
 
 import org.slf4j.LoggerFactory
+import ai.chronon.aggregator.test.Column
 import ai.chronon.aggregator.windowing.TsUtils
 import ai.chronon.api
 import ai.chronon.api.Constants.ChrononMetadataKey
@@ -30,7 +31,7 @@ import ai.chronon.spark.catalog.TableUtils
 import ai.chronon.spark.{Join => _, _}
 import junit.framework.TestCase
 import org.apache.spark.sql.catalyst.expressions.GenericRow
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{col, from_unixtime, lit}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.junit.Assert.{assertEquals, assertTrue}
 
@@ -39,6 +40,7 @@ import java.util.TimeZone
 import java.util.concurrent.Executors
 import scala.collection.Seq
 import scala.concurrent.ExecutionContext
+import scala.util.Random
 import scala.util.ScalaJavaConversions._
 
 class ChainingFetcherTest extends TestCase {
@@ -399,14 +401,29 @@ class ChainingFetcherTest extends TestCase {
   /**
     * Chaining join whose chained GroupBy sits on a parent join with an entity left side: the latest
     * ratings of the listings a user inquired about in the last 7 days.
-    * Every inquiry is mutated some time after it is created, and user 12's two serving-day inquiries
-    * are mutated in the opposite order to the one they were created in, so an aggregation ordered by
-    * mutation time differs from one ordered by the row time (`created_ts`).
+    * All of the data is random. Every inquiry is created at `created_ts` and lands in the mutation
+    * table some time later the same day, so the order the inquiries were mutated in is not the
+    * order they were created in.
     */
   def generateEntityLeftChainingJoinData(namespace: String, endDs: String): api.Join = {
-    val parentJoin = generateMutationData(namespace, Accuracy.TEMPORAL)
+    tableUtils.createDatabase(namespace)
+    val partitionSpec = tableUtils.partitionSpec
+    // DataFrameGen draws timestamps up to now. Move them back to end with the serving day, so that
+    // the serving day is a full day of data whatever time the test runs at.
+    val shiftMillis = System.currentTimeMillis() - partitionSpec.epochMillis(partitionSpec.after(endDs))
+    def randomEvents(columns: Seq[Column], count: Int, days: Int): DataFrame = {
+      val events = DataFrameGen.events(spark, columns, count, days).na.drop().dropDuplicates(Constants.TimeColumn)
+      val shifted = events.withColumn(Constants.TimeColumn, col(Constants.TimeColumn) - shiftMillis)
+      shifted.withColumn(tableUtils.partitionColumn,
+                         from_unixtime(col(Constants.TimeColumn) / 1000, partitionSpec.format))
+    }
 
-    // Inquiries a user made about a listing: created at `created_ts`, changed at `mutation_ts`.
+    // {listing, rating, ts, ds}
+    val ratingTable = s"$namespace.listing_ratings"
+    randomEvents(Seq(Column("listing", LongType, 20), Column("rating", IntType, 100)), count = 500, days = 10)
+      .save(ratingTable)
+
+    // Inquiries a user made about a listing. Each is inserted once, at `mutation_ts`.
     val inquirySchema = StructType(
       "listing_inquiries",
       Array(StructField("user", LongType),
@@ -425,46 +442,61 @@ class ChainingFetcherTest extends TestCase {
         StructField("ds", StringType)
       )
     )
-    val inquirySnapshots = Seq("2021-04-15", "2021-04-16", "2021-04-17").map { ds =>
-      Row(12L, 123L, toTs("2021-04-15 08:00:00"), ds)
-    }.toList
-    val inquiryMutations = Seq(
-      Row(12L, 59L, toTs("2021-04-18 09:00:00"), toTs("2021-04-18 10:30:00"), false, endDs),
-      Row(12L, 1L, toTs("2021-04-18 10:00:00"), toTs("2021-04-18 10:10:00"), false, endDs),
-      Row(88L, 456L, toTs("2021-04-18 11:00:00"), toTs("2021-04-18 11:45:00"), false, endDs)
-    ).toList
+    val inquiryMutations =
+      randomEvents(Seq(Column("user", LongType, 5), Column("listing", LongType, 20)), count = 400, days = 4)
+        .collect()
+        .map { inquiry =>
+          val createdTs = inquiry.getAs[Long](Constants.TimeColumn)
+          val ds = inquiry.getAs[String](tableUtils.partitionColumn)
+          val dayEndTs = partitionSpec.epochMillis(partitionSpec.after(ds))
+          val mutationTs = createdTs + (Random.nextDouble() * (dayEndTs - createdTs)).toLong
+          Row(inquiry.getAs[Long]("user"), inquiry.getAs[Long]("listing"), createdTs, mutationTs, false, ds)
+        }
+        .toList
+    // the snapshot of a day holds every inquiry inserted up to that day
+    val inquiryDays = inquiryMutations.map(_.getString(5)).distinct
+    val inquirySnapshots = for {
+      ds <- inquiryDays
+      inquiry <- inquiryMutations if inquiry.getString(5) <= ds
+    } yield Row(inquiry.get(0), inquiry.get(1), inquiry.get(2), ds)
     TestUtils.makeDf(spark, inquirySchema, inquirySnapshots).save(s"$namespace.${inquirySchema.name}")
     TestUtils.makeDf(spark, inquiryMutationSchema, inquiryMutations).save(s"$namespace.${inquiryMutationSchema.name}")
 
-    // User search listing event. Schema: user, listing, ts, ds
-    val searchSchema = StructType(
-      "user_search_listing_event",
-      Array(StructField("user", LongType),
-            StructField("listing", LongType),
-            StructField("ts", LongType),
-            StructField("ds", StringType))
-    )
-    val searchData = Seq(
-      Row(12L, 59L, toTs("2021-04-18 12:00:00"), endDs),
-      Row(88L, 1L, toTs("2021-04-18 13:00:00"), endDs)
-    ).toList
-    TestUtils.makeDf(spark, searchSchema, searchData).save(s"$namespace.${searchSchema.name}")
+    // {user, ts, ds} - all on the serving day
+    val searchTable = s"$namespace.user_searches"
+    randomEvents(Seq(Column("user", LongType, 5)), count = 100, days = 1).save(searchTable)
 
-    val startPartition = "2021-04-15"
+    val ratingGroupBy = Builders.GroupBy(
+      sources = Seq(
+        Builders.Source.events(
+          query = Builders.Query(selects = Builders.Selects("listing", "ts", "rating"),
+                                 startPartition = partitionSpec.minus(endDs, new Window(10, TimeUnit.DAYS))),
+          table = ratingTable,
+          topic = "entity_left_rating_topic"
+        )),
+      keyColumns = Seq("listing"),
+      aggregations = Seq(Builders.Aggregation(operation = Operation.LAST, inputColumn = "rating", windows = null)),
+      accuracy = Accuracy.TEMPORAL,
+      metaData = Builders.MetaData(name = "entity_left_parent_gb", namespace = namespace, team = "chronon")
+    )
+    val startPartition = inquiryDays.min
     // MockStreamBuilder reads the topic name as a table, so the topic is the mutation table itself.
-    parentJoin.setLeft(
-      Builders.Source.entities(
-        query = Builders.Query(selects = Builders.Selects("user", "listing", "created_ts"),
-                               startPartition = startPartition),
+    val parentJoin = Builders.Join(
+      left = Builders.Source.entities(
+        query =
+          Builders.Query(selects = Builders.Selects("user", "listing", "created_ts"), startPartition = startPartition),
         snapshotTable = s"$namespace.${inquirySchema.name}",
         mutationTable = s"$namespace.${inquiryMutationSchema.name}",
         mutationTopic = s"$namespace.${inquiryMutationSchema.name}"
-      ))
+      ),
+      joinParts = Seq(Builders.JoinPart(groupBy = ratingGroupBy)),
+      metaData = Builders.MetaData(name = "entity_left_parent_join", namespace = namespace, team = "chronon")
+    )
     val chainingGroupBy = Builders.GroupBy(
       sources = Seq(
         Builders.Source.joinSource(
           parentJoin,
-          Builders.Query(selects = Builders.Selects("user", "fetcher_parent_gb_rating_last"),
+          Builders.Query(selects = Builders.Selects("user", "entity_left_parent_gb_rating_last"),
                          startPartition = startPartition,
                          timeColumn = "created_ts")
         )),
@@ -472,20 +504,18 @@ class ChainingFetcherTest extends TestCase {
       aggregations = Seq(
         Builders.Aggregation(operation = Operation.LAST_K,
                              argMap = Map("k" -> "10"),
-                             inputColumn = "fetcher_parent_gb_rating_last",
+                             inputColumn = "entity_left_parent_gb_rating_last",
                              windows = Seq(new Window(7, TimeUnit.DAYS)))
       ),
       metaData = Builders.MetaData(name = "chaining_entity_left_gb", namespace = namespace),
       accuracy = Accuracy.TEMPORAL
     )
 
-    val leftSource =
-      Builders.Source.events(
-        query = Builders.Query(selects = Builders.Selects("user", "listing", "ts"), startPartition = startPartition),
-        table = s"$namespace.${searchSchema.name}"
-      )
     Builders.Join(
-      left = leftSource,
+      left = Builders.Source.events(
+        query = Builders.Query(selects = Builders.Selects("user", "ts"), startPartition = endDs),
+        table = searchTable
+      ),
       joinParts = Seq(Builders.JoinPart(groupBy = chainingGroupBy)),
       metaData = Builders.MetaData(name = "chaining_entity_left_join", namespace = namespace, team = "chronon")
     )
@@ -496,13 +526,13 @@ class ChainingFetcherTest extends TestCase {
     * the kv timestamp. The chained stream has to keep the two apart, so that what is served online
     * is ordered and windowed by the row time, as the batch upload is.
     *
-    * The expected rows are written out instead of taken from the offline join as in the tests above:
-    * the offline backfill of the chained GroupBy reads the left side's mutations without the parent
-    * join's columns, so it cannot compute the serving day.
+    * The expected values are derived from the generated tables instead of taken from the offline
+    * join as in the tests above: the offline backfill of the chained GroupBy reads the left side's
+    * mutations without the parent join's columns, so it cannot compute the serving day.
     */
   def testFetchChainingEntityLeft(): Unit = {
     val namespace = "chaining_entity_left"
-    val endDs = "2021-04-18"
+    val endDs = this.tableUtils.partitionSpec.before(today)
     val chainingJoinConf = generateEntityLeftChainingJoinData(namespace, endDs)
     val chainingGroupBy = chainingJoinConf.joinParts.get(0).groupBy
     assertTrue(chainingGroupBy.sources.get(0).getJoinSource.getJoin.getLeft.isSetEntities)
@@ -519,27 +549,75 @@ class ChainingFetcherTest extends TestCase {
     OnlineUtils.serve(tableUtils, inMemoryKvStore, kvStoreFunc, namespace, endDs, chainingGroupBy)
     new MetadataStore(inMemoryKvStore, timeoutMillis = 10000).putJoinConf(chainingJoinConf)
 
-    // Ratings of the inquired listings, latest inquiry first. Listing 123 (rating 8) comes from the
-    // batch upload. On the serving day user 12 inquired about listing 59 (rating 6) and then about
-    // listing 1 (rating 4), but the inquiry about listing 59 was mutated last.
-    val expected: Map[Long, Seq[Int]] = Map(
-      12L -> Seq(4, 6, 8),
-      88L -> Seq(10)
+    // What the chained GroupBy aggregates: one rating per inquiry, the latest one of the inquired
+    // listing. Inquiries from before the serving day come from the batch upload, which joins them
+    // with the ratings as of the end of the batch; the ones on the serving day are streamed and
+    // joined with the ratings as of their mutation time.
+    val batchEndTs = tableUtils.partitionSpec.epochMillis(endDs)
+    val ratings = tableUtils
+      .sql(s"SELECT listing, ts, rating FROM $namespace.listing_ratings")
+      .collect()
+      .map(row => (row.getLong(0), row.getLong(1), row.getInt(2)))
+    def ratingAt(listing: Long, ts: Long): Option[Int] =
+      ratings
+        .filter { case (ratedListing, ratedTs, _) => ratedListing == listing && ratedTs < ts }
+        .sortBy(_._2)
+        .lastOption
+        .map(_._3)
+    case class RatedInquiry(user: Long, createdTs: Long, mutationTs: Long, rating: Int)
+    val ratedInquiries = tableUtils
+      .sql(s"SELECT user, listing, created_ts, mutation_ts FROM $namespace.listing_inquiries_mutations")
+      .collect()
+      .flatMap { row =>
+        val mutationTs = row.getLong(3)
+        ratingAt(row.getLong(1), math.max(mutationTs, batchEndTs))
+          .map(RatedInquiry(row.getLong(0), row.getLong(2), mutationTs, _))
+      }
+    // Every inquiry is within the 7 day window of every query, so the window cuts nothing off. The
+    // batch upload always orders by the row time, `streamOrder` is the time streamed rows are ordered by.
+    def lastRatings(user: Long, queryTs: Long, streamOrder: RatedInquiry => Long): Seq[Int] =
+      ratedInquiries
+        .filter(inquiry => inquiry.user == user && inquiry.mutationTs < queryTs)
+        .sortBy(inquiry => if (inquiry.mutationTs < batchEndTs) -inquiry.createdTs else -streamOrder(inquiry))
+        .take(10)
+        .map(_.rating)
+        .toSeq
+
+    val queries = tableUtils
+      .sql(s"SELECT user, ts FROM $namespace.user_searches WHERE ds = '$endDs'")
+      .collect()
+      .map(row => (row.getLong(0), row.getLong(1)))
+    assertTrue("there should be queries on the serving day", queries.nonEmpty)
+    val expected: Map[(Long, Long), Seq[Int]] = queries.map {
+      case (user, ts) => (user, ts) -> lastRatings(user, ts, _.createdTs)
+    }.toMap
+    // the data has to tell the row time from the mutation time, or this test checks nothing
+    assertTrue(
+      "ordering by mutation time should give different ratings for some query",
+      queries.exists { case (user, ts) => lastRatings(user, ts, _.mutationTs) != expected((user, ts)) }
     )
-    val requests = Seq(
-      Request(chainingJoinConf.metaData.nameToFilePath, Map("user" -> Long.box(12L)), Some(toTs("2021-04-18 12:00:00"))),
-      Request(chainingJoinConf.metaData.nameToFilePath, Map("user" -> Long.box(88L)), Some(toTs("2021-04-18 13:00:00")))
-    )
-    val feature = "chaining_entity_left_gb_fetcher_parent_gb_rating_last_last10_7d"
-    val fetched: Map[Long, Seq[Int]] = FetcherTestUtil
-      .joinResponses(spark, requests.toArray, mockApi)
+
+    val requests = queries.map {
+      case (user, ts) => Request(chainingJoinConf.metaData.nameToFilePath, Map("user" -> Long.box(user)), Some(ts))
+    }
+    val feature = "chaining_entity_left_gb_entity_left_parent_gb_rating_last_last10_7d"
+    val fetched: Map[(Long, Long), Seq[Int]] = FetcherTestUtil
+      .joinResponses(spark, requests, mockApi)
       ._1
       .map { response =>
-        val ratings = response.values.get(feature).asInstanceOf[java.util.List[Integer]]
-        response.request.keys("user").asInstanceOf[Long] -> ratings.toScala.map(_.intValue()).toSeq
+        val ratings = response.values.get
+          .get(feature)
+          .flatMap(Option(_))
+          .map(_.asInstanceOf[java.util.List[Integer]].toScala.map(_.intValue()).toSeq)
+          .getOrElse(Seq.empty)
+        (response.request.keys("user").asInstanceOf[Long], response.request.atMillis.get) -> ratings
       }
       .toMap
 
-    assertEquals(expected, fetched)
+    val mismatches = expected.filter { case (query, ratings) => !fetched.get(query).contains(ratings) }
+    mismatches.take(10).foreach {
+      case (query, ratings) => logger.info(s"query $query expected $ratings but fetched ${fetched.get(query)}")
+    }
+    assertEquals(s"${mismatches.size} of ${expected.size} queries differ", 0, mismatches.size)
   }
 }
