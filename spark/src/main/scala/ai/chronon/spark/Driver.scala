@@ -22,7 +22,7 @@ import ai.chronon.api.ThriftJsonCodec
 import ai.chronon.online._
 import ai.chronon.spark.catalog.TableUtils
 import ai.chronon.spark.stats.{CompareBaseJob, CompareJob, ConsistencyJob, SummaryJob}
-import ai.chronon.spark.streaming.{JoinSourceRunner, TopicChecker}
+import ai.chronon.spark.streaming.{JoinSourceRunner, KafkaClientConfig, TopicChecker}
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
 import org.apache.commons.io.FileUtils
@@ -955,8 +955,11 @@ object Driver {
 
   object GroupByStreaming {
     @transient lazy val logger = LoggerFactory.getLogger(getClass)
-    def dataStream(session: SparkSession, host: String, topic: String): DataFrame = {
-      TopicChecker.topicShouldExist(topic, host)
+    def dataStream(session: SparkSession,
+                   host: String,
+                   topic: String,
+                   clientConfig: Map[String, String] = Map.empty): DataFrame = {
+      TopicChecker.topicShouldExist(topic, host, clientConfig)
       session.streams.addListener(new StreamingQueryListener() {
         override def onQueryStarted(queryStarted: QueryStartedEvent): Unit = {
           logger.info("Query started: " + queryStarted.id)
@@ -973,6 +976,7 @@ object Driver {
         .option("kafka.bootstrap.servers", host)
         .option("subscribe", topic)
         .option("enable.auto.commit", "true")
+        .options(clientConfig.map { case (k, v) => s"kafka.$k" -> v })
         .load()
         .selectExpr("value")
     }
@@ -1086,9 +1090,12 @@ object Driver {
               host.isDefined && port.isDefined,
               "Either specify a kafkaBootstrap url or provide host and port in your topic definition as topic/host=host/port=port")
           val inputStream: DataFrame =
-            dataStream(session,
-                       args.kafkaBootstrap.getOrElse(s"${host.get}:${port.get}"),
-                       streamingSource.get.cleanTopic)
+            dataStream(
+              session,
+              args.kafkaBootstrap.getOrElse(s"${host.get}:${port.get}"),
+              streamingSource.get.cleanTopic,
+              KafkaClientConfig.resolve(streamingSource.get.topicTokens, session)
+            )
           new streaming.GroupBy(inputStream, session, groupByConf, args.impl(args.serializableProps), args.debug())
             .run()
         }

@@ -31,7 +31,8 @@ object KafkaStreamBuilder extends StreamBuilder {
   override def from(topicInfo: TopicInfo)(implicit session: SparkSession, conf: Map[String, String]): DataStream = {
     val conf = topicInfo.params
     val bootstrap = conf.getOrElse("bootstrap", conf("host") + conf.get("port").map(":" + _).getOrElse(""))
-    TopicChecker.topicShouldExist(topicInfo.name, bootstrap)
+    val clientConfig = KafkaClientConfig.resolve(conf, session)
+    TopicChecker.topicShouldExist(topicInfo.name, bootstrap, clientConfig)
     session.streams.addListener(new StreamingQueryListener() {
       override def onQueryStarted(queryStarted: QueryStartedEvent): Unit = {
         logger.info("Query started: " + queryStarted.id)
@@ -51,10 +52,11 @@ object KafkaStreamBuilder extends StreamBuilder {
       .option("kafka.bootstrap.servers", bootstrap)
       .option("subscribe", topicInfo.name)
       .option("enable.auto.commit", "true")
+      .options(clientConfig.map { case (k, v) => s"kafka.$k" -> v })
     val reader = maxOffsetsPerTrigger
       .map(v => baseReader.option("maxOffsetsPerTrigger", v))
       .getOrElse(baseReader)
     val df = reader.load().selectExpr("value")
-    DataStream(df, partitions = TopicChecker.getPartitions(topicInfo.name, bootstrap = bootstrap), topicInfo)
+    DataStream(df, partitions = TopicChecker.getPartitions(topicInfo.name, bootstrap, clientConfig), topicInfo)
   }
 }
