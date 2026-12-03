@@ -17,7 +17,7 @@
 package ai.chronon.spark.streaming
 
 import ai.chronon.api
-import ai.chronon.api.Extensions.{DerivationOps, GroupByOps, JoinOps, MetadataOps, QueryOps, SourceOps}
+import ai.chronon.api.Extensions.{AggregationsOps, DerivationOps, GroupByOps, JoinOps, MetadataOps, QueryOps, SourceOps}
 import ai.chronon.api._
 import ai.chronon.online.Fetcher.{Request, ResponseWithContext}
 import ai.chronon.online.KVStore.PutRequest
@@ -124,31 +124,54 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
 
   val keyColumns: Array[String] = groupByConf.keyColumns.toScala.toArray
 
+  // Row time of an entity row, taken from where the batch upload takes it: the join source query,
+  // either its time column or a `ts` it selects explicitly. It is read off the configuration and
+  // not off the schema - a `ts` column that merely passes through (selected by the left query, say)
+  // is not a row time anybody asked for, and the batch upload may not even see it.
+  private lazy val entityRowTime: Option[(String, String)] = {
+    val query = groupByConf.streamingSource.get.getJoinSource.query
+    if (groupByConf.dataModel != api.DataModel.Entities) None
+    else
+      Option(query.timeColumn)
+        .orElse(Option(query.selects).flatMap(selects => Option(selects.get(Constants.TimeColumn))))
+        .map(Constants.TimeColumn -> _)
+  }
+
   // A mutation is stored as its aggregation inputs followed by [ts, is_before]
   // (Constants.MutationAvroFields). The fetcher reads the row time from that `ts` slot and the
   // mutation time from the kv timestamp, so the slot has to hold the row time for windows and
   // time-ordered aggregations to agree with the batch upload and the non-chained streaming job.
-  // Without a row time (no time column in the query) the mutation time stands in for it.
-  private def valueColumns(inputSchema: StructType): Array[String] =
+  // Without a configured row time the mutation time stands in for it, which only aggregations that
+  // do not look at the time can live with - see validateEntityRowTime.
+  private lazy val valueColumns: Array[String] =
     groupByConf.dataModel match {
       case api.DataModel.Events => groupByConf.aggregationInputs
       case api.DataModel.Entities =>
-        val rowTimeColumn = if (hasRowTime(inputSchema)) Constants.TimeColumn else Constants.MutationTimeColumn
+        val rowTimeColumn = if (entityRowTime.isDefined) Constants.TimeColumn else Constants.MutationTimeColumn
         groupByConf.aggregationInputs ++ Seq(rowTimeColumn, Constants.ReversalColumn)
     }
 
-  private def hasRowTime(schema: StructType): Boolean =
-    schema.fields.exists(field => field.name == Constants.TimeColumn && field.dataType == LongType)
-
-  // Row time of an entity row, derived the way the batch side does it: from the query's time
-  // column. The join source query may leave it unset and carry forward the `ts` the left query
-  // produced, which is what `upstream` is for.
-  private def entityRowTime(query: Query, upstream: Option[StructType] = None): Option[(String, String)] =
-    if (groupByConf.dataModel != api.DataModel.Entities) None
-    else
-      Option(query.timeColumn)
-        .orElse(upstream.filter(hasRowTime).map(_ => Constants.TimeColumn))
-        .map(Constants.TimeColumn -> _)
+  // Fails the job at startup instead of letting it serve values the batch upload disagrees with.
+  private def validateEntityRowTime(joinSourceSchema: StructType): Unit =
+    if (groupByConf.dataModel == api.DataModel.Entities) {
+      val name = groupByConf.metaData.name
+      val needsTimestamp = Option(groupByConf.getAggregations).exists(_.toScala.needsTimestamp)
+      require(
+        entityRowTime.isDefined || !needsTimestamp,
+        s"GroupBy $name has windowed or time based aggregations (first, last, firstK, lastK) over a join source " +
+          "with an entity left side, but its join source query has no row time. Set the time column of the join " +
+          s"source query, or select `${Constants.TimeColumn}` in it."
+      )
+      entityRowTime.foreach {
+        case (_, expression) =>
+          val dataType = joinSourceSchema(Constants.TimeColumn).dataType
+          require(
+            dataType == LongType,
+            s"The row time of GroupBy $name, `$expression`, is of type ${dataType.catalogString}. " +
+              "It has to be a LONG of milliseconds since epoch."
+          )
+      }
+    }
 
   private def getProp(prop: String, default: String) = session.conf.get(s"spark.chronon.stream.chain.${prop}", default)
 
@@ -196,7 +219,7 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
   private case class PutRequestHelper(inputSchema: StructType) extends Serializable {
     @transient implicit lazy val logger = LoggerFactory.getLogger(getClass)
     private val keyIndices: Array[Int] = keyColumns.map(inputSchema.fieldIndex)
-    private val valueIndices: Array[Int] = valueColumns(inputSchema).map(inputSchema.fieldIndex)
+    private val valueIndices: Array[Int] = valueColumns.map(inputSchema.fieldIndex)
     private val tsIndex: Int = inputSchema.fieldIndex(eventTimeColumn)
     private val keySparkSchema: StructType = StructType(keyIndices.map(inputSchema))
     private val keySchema: api.StructType = SparkConversions.toChrononStruct("key", keySparkSchema)
@@ -287,7 +310,7 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
       leftStreamSchema = StructType((mutationFields ++ leftStreamSchema).distinct)
     }
     val leftSourceSchema: StructType =
-      outputSchema(leftStreamSchema, enrichQuery(left.query, entityRowTime(left.query))) // apply same thing
+      outputSchema(leftStreamSchema, enrichQuery(left.query, rowTime = None)) // apply same thing
 
     // joinSchema = leftSourceSchema ++ joinCodec.valueSchema
     val joinCodec: JoinCodec = apiImpl
@@ -305,8 +328,8 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
     val joinOutputSchema: StructType = StructType(
       leftSourceSchema ++ SparkConversions.fromChrononSchema(joinCodec.valueSchema))
     val joinSourceSchema: StructType =
-      outputSchema(joinOutputSchema,
-                   enrichQuery(joinSource.query, entityRowTime(joinSource.query, Some(joinOutputSchema))))
+      outputSchema(joinOutputSchema, enrichQuery(joinSource.query, entityRowTime))
+    validateEntityRowTime(joinSourceSchema)
 
     // Metadata schema
     val chainingFetchTsSchema = StructType(
@@ -893,7 +916,7 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
 
     val leftStreamingQuery = groupByConf.buildLeftStreamingQuery(left.query, decoded.df.schema.fieldNames.toSeq)
 
-    val leftSource: Dataset[Row] = applyQuery(decoded.df, left.query, decoded, "left", entityRowTime(left.query))
+    val leftSource: Dataset[Row] = applyQuery(decoded.df, left.query, decoded, "left", rowTime = None)
     // key format joins/<team>/join_name
     val joinRequestName = joinSource.join.metaData.getName.replaceFirst("\\.", "/")
     logger.info(s"Upstream join request name: $joinRequestName")
@@ -936,7 +959,6 @@ class JoinSourceRunner(groupByConf: api.GroupBy, conf: Map[String, String] = Map
     )
 
     // Map to downstream chained GroupBy's inputs and write to KVStore
-    val joinSourceRowTime = entityRowTime(joinSource.query, Some(enriched.schema))
-    writeToKVStore(applyQuery(enriched, joinSource.query, decoded, "joinsource", joinSourceRowTime))
+    writeToKVStore(applyQuery(enriched, joinSource.query, decoded, "joinsource", entityRowTime))
   }
 }

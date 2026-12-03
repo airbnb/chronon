@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.GenericRow
 import org.apache.spark.sql.functions.{col, from_unixtime, lit}
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.junit.Assert.{assertEquals, assertTrue}
+import org.scalatest.Assertions.intercept
 
 import java.lang
 import java.util.TimeZone
@@ -405,7 +406,9 @@ class ChainingFetcherTest extends TestCase {
     * table some time later the same day, so the order the inquiries were mutated in is not the
     * order they were created in.
     */
-  def generateEntityLeftChainingJoinData(namespace: String, endDs: String): api.Join = {
+  def generateEntityLeftChainingJoinData(namespace: String,
+                                         endDs: String,
+                                         joinSourceTimeColumn: String = "created_ts"): api.Join = {
     tableUtils.createDatabase(namespace)
     val partitionSpec = tableUtils.partitionSpec
     // DataFrameGen draws timestamps up to now. Move them back to end with the serving day, so that
@@ -498,7 +501,7 @@ class ChainingFetcherTest extends TestCase {
           parentJoin,
           Builders.Query(selects = Builders.Selects("user", "entity_left_parent_gb_rating_last"),
                          startPartition = startPartition,
-                         timeColumn = "created_ts")
+                         timeColumn = joinSourceTimeColumn)
         )),
       keyColumns = Seq("user"),
       aggregations = Seq(
@@ -619,5 +622,32 @@ class ChainingFetcherTest extends TestCase {
       case (query, ratings) => logger.info(s"query $query expected $ratings but fetched ${fetched.get(query)}")
     }
     assertEquals(s"${mismatches.size} of ${expected.size} queries differ", 0, mismatches.size)
+  }
+
+  /**
+    * Without a row time the chained stream could only order and window mutations by their mutation
+    * time, which the batch upload does not do. The left query selecting a time is not enough: the
+    * batch upload reads the parent join through the join source query.
+    */
+  def testChainingEntityLeftRequiresRowTime(): Unit = {
+    val namespace = "chaining_entity_left_no_row_time"
+    val endDs = this.tableUtils.partitionSpec.before(today)
+    val chainingJoinConf = generateEntityLeftChainingJoinData(namespace, endDs, joinSourceTimeColumn = null)
+    val chainingGroupBy = chainingJoinConf.joinParts.get(0).groupBy
+    val parentJoin = chainingGroupBy.streamingSource.get.getJoinSource.getJoin
+    parentJoin.getLeft.getEntities.getQuery.setTimeColumn("created_ts")
+
+    implicit val tableUtils: TableUtils = TableUtils(spark)
+    val kvStoreFunc = () => OnlineUtils.buildInMemoryKVStore("ChainingFetcherTest")
+    val inMemoryKvStore = kvStoreFunc()
+    parentJoin.joinParts.toScala.foreach(jp =>
+      OnlineUtils.serve(tableUtils, inMemoryKvStore, kvStoreFunc, namespace, endDs, jp.groupBy, dropDsOnWrite = true))
+    inMemoryKvStore.create(ChrononMetadataKey)
+    new MetadataStore(inMemoryKvStore, timeoutMillis = 10000).putJoinConf(parentJoin)
+
+    val failure = intercept[IllegalArgumentException] {
+      OnlineUtils.putStreamingNew(chainingGroupBy, endDs, namespace, kvStoreFunc, debug = false)(spark)
+    }
+    assertTrue(failure.getMessage, failure.getMessage.contains("has no row time"))
   }
 }
