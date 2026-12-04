@@ -37,17 +37,22 @@ import scala.util.Try
 object TopicChecker {
   @transient lazy val logger = LoggerFactory.getLogger(getClass)
 
-  def getPartitions(topic: String, bootstrap: String): Int = {
+  private def adminProps(bootstrap: String, clientConfig: Map[String, String]): Properties = {
     val props = new Properties()
+    clientConfig.foreach { case (k, v) => props.put(k, v) }
     props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap)
+    props
+  }
+
+  def getPartitions(topic: String, bootstrap: String, clientConfig: Map[String, String] = Map.empty): Int = {
+    val props = adminProps(bootstrap, clientConfig)
     val adminClient = AdminClient.create(props)
     val topicDescription = adminClient.describeTopics(util.Arrays.asList(topic)).values().get(topic);
     topicDescription.get().partitions().size()
   }
 
-  def topicShouldExist(topic: String, bootstrap: String): Unit = {
-    val props = new Properties()
-    props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap)
+  def topicShouldExist(topic: String, bootstrap: String, clientConfig: Map[String, String] = Map.empty): Unit = {
+    val props = adminProps(bootstrap, clientConfig)
     try {
       val adminClient = AdminClient.create(props)
       val options = new ListTopicsOptions()

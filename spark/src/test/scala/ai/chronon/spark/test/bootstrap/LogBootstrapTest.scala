@@ -41,7 +41,6 @@ class LogBootstrapTest {
   val namespace = "test_log_bootstrap"
   private implicit val tableUtils: TableUtils = TableUtils(spark)
   tableUtils.createDatabase(namespace)
-  private val today = tableUtils.partitionSpec.at(System.currentTimeMillis())
 
   @Test
   def testBootstrap(): Unit = {
@@ -140,7 +139,7 @@ class LogBootstrapTest {
     mockApi
       .loggedValuesToDf(logs, spark)
       .save(mockApi.logTable, partitionColumns = Seq(tableUtils.partitionColumn, "name"))
-    SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, today, endDs)
+    SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, endDs)
     val flattenerJob = new LogFlattenerJob(spark, joinV1, endDs, mockApi.logTable, mockApi.schemaTable)
     flattenerJob.buildLogTable()
 

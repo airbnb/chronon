@@ -585,17 +585,18 @@ class GroupByIncrementalTest {
       createTestSourceIncremental(windowSize = 30,
                                   suffix = "_dedup",
                                   partitionColOpt = Some(tableUtils.partitionColumn))
+    // Read the clock once. mkConf runs again after the first backfill, and a second read after UTC midnight would
+    // start the non-incremental backfill a day later than the incremental one it is compared with.
+    val today = tableUtils.partitionSpec.at(System.currentTimeMillis())
     def mkConf(name: String): ai.chronon.api.GroupBy =
       Builders.GroupBy(
         sources = Seq(source),
         keyColumns = Seq("item"),
         aggregations = aggregations,
         metaData = Builders.MetaData(name = name, namespace = namespace, team = "chronon"),
-        backfillStartDate = tableUtils.partitionSpec.minus(tableUtils.partitionSpec.at(System.currentTimeMillis()),
-                                                           new Window(5, TimeUnit.DAYS))
+        backfillStartDate = tableUtils.partitionSpec.minus(today, new Window(5, TimeUnit.DAYS))
       )
 
-    val today = tableUtils.partitionSpec.at(System.currentTimeMillis())
     val incConf = mkConf("dedup_incremental")
     GroupBy.computeBackfill(incConf, today, tableUtils, stepDays = Some(1), incrementalMode = true)
 
