@@ -610,7 +610,7 @@ class FetcherTest extends TestCase {
       correctedLaggedResponse.save(mockApi.logTable, partitionColumns = Seq(tableUtils.partitionColumn, "name"))
 
       // build flattened log table
-      SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, today, today)
+      SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, today)
       val flattenerJob = new LogFlattenerJob(spark, joinConf, today, mockApi.logTable, mockApi.schemaTable)
       flattenerJob.buildLogTable()
 
