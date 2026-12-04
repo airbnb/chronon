@@ -350,7 +350,10 @@ class DerivationTest {
       metaData = Builders.MetaData(name = "test.derivations_join_no_star", namespace = namespace, team = "chronon")
     )
 
-    val runner = new ai.chronon.spark.Join(joinConf, today, tableUtils)
+    // End the join at the last partition of the generated queries, not at the class-level `today`: the output is
+    // compared with every generated row, and rows generated after UTC midnight are past a `today` captured before it.
+    val endDs = spark.table(queryTable).select(max(tableUtils.partitionColumn)).head().getString(0)
+    val runner = new ai.chronon.spark.Join(joinConf, endDs, tableUtils)
     val outputDf = runner.computeJoin()
 
     // assert that no computation happened for join part since all derivations have been bootstrapped
@@ -460,7 +463,7 @@ class DerivationTest {
     mockApi
       .loggedValuesToDf(logs, spark)
       .save(mockApi.logTable, partitionColumns = Seq(tableUtils.partitionColumn, "name"))
-    SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, today, endDs)
+    SchemaEvolutionUtils.runLogSchemaGroupBy(mockApi, endDs)
     val flattenerJob = new LogFlattenerJob(spark, bootstrapJoin, endDs, mockApi.logTable, mockApi.schemaTable)
     flattenerJob.buildLogTable()
     val logDf = spark.table(bootstrapJoin.metaData.loggedTable)
