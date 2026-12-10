@@ -760,6 +760,66 @@ class GroupByTest {
     assertEquals(0, diff.count())
   }
 
+  // A chained source on a parent join with an entity left gets the join's columns on its snapshot only.
+  // A point-in-time backfill has to say so, rather than fail on the raw mutation rows.
+  @Test
+  def testTemporalBackfillOfChainedEntitySourceFailsWithReason(): Unit = {
+    lazy val spark: SparkSession =
+      SparkSessionBuilder.build("GroupByTest" + "_" + Random.alphanumeric.take(6).mkString, local = true)
+    implicit val tableUtils = TableUtils(spark)
+    val namespace = "test_chained_entity_backfill"
+    tableUtils.createDatabase(namespace)
+    val today = tableUtils.partitionSpec.at(System.currentTimeMillis())
+    val ds = tableUtils.partitionSpec.minus(today, new Window(3, TimeUnit.DAYS))
+
+    val columns = Seq(Column("vendor", StringType, 10), Column("review", LongType, 10))
+    val (snapshotDf, mutationsDf) = DataFrameGen.mutations(spark, columns, 1000, 7, 0.2, 1, keyColumnName = "vendor")
+    val snapshotTable = s"$namespace.reviews_snapshot"
+    val mutationTable = s"$namespace.reviews_mutations"
+    snapshotDf.save(snapshotTable)
+    mutationsDf.save(mutationTable)
+    val queriesDf = DataFrameGen.events(spark, Seq(Column("vendor", StringType, 10)), 100, 7)
+
+    def backfillError(joinName: String, leftMutationTable: String): String = {
+      val parentJoin = Builders.Join(
+        left = Builders.Source.entities(query = Builders.Query(),
+                                        snapshotTable = snapshotTable,
+                                        mutationTable = leftMutationTable,
+                                        mutationTopic = "reviews_mutation_topic"),
+        joinParts = Seq.empty,
+        metaData = Builders.MetaData(name = joinName, namespace = namespace, team = "chronon")
+      )
+      // the parent join's output: the snapshot, with a column that the mutation table doesn't have
+      snapshotDf
+        .withColumn("enriched", org.apache.spark.sql.functions.lit(1L))
+        .save(parentJoin.metaData.outputTable)
+      val chainingGroupBy = Builders.GroupBy(
+        sources =
+          Seq(Builders.Source.joinSource(parentJoin, Builders.Query(selects = Builders.Selects("vendor", "enriched")))),
+        keyColumns = Seq("vendor"),
+        aggregations = Seq(Builders.Aggregation(operation = Operation.SUM, inputColumn = "enriched")),
+        metaData = Builders.MetaData(name = s"${joinName}_chaining_gb", namespace = namespace),
+        accuracy = ai.chronon.api.Accuracy.TEMPORAL
+      )
+      val groupBy = GroupBy.from(chainingGroupBy, PartitionRange(ds, ds), tableUtils, computeDependency = false)
+      try {
+        groupBy.temporalEntities(queriesDf)
+        fail("a point-in-time backfill of a chained entity source should fail")
+        null
+      } catch {
+        case e: IllegalArgumentException => e.getMessage
+      }
+    }
+
+    val unresolved = backfillError("parent_join_with_mutations", mutationTable)
+    assertTrue(unresolved, unresolved.contains("doesn't resolve on the mutation table"))
+    assertTrue(unresolved, unresolved.contains("parent join has an entity left"))
+
+    val missing = backfillError("parent_join_without_mutations", null)
+    assertTrue(missing, missing.contains("needs a mutation table"))
+    assertTrue(missing, missing.contains("parent join has an entity left"))
+  }
+
   @Test
   def testDescriptiveStats(): Unit = {
     lazy val spark: SparkSession =
@@ -1022,9 +1082,9 @@ class GroupByTest {
   }
 
   /**
-   * Test that GroupBy derivations without wildcards preserve infrastructure columns (keys, partition, time).
-   * This validates the fix for the bug where derivations would drop necessary columns.
-   */
+    * Test that GroupBy derivations without wildcards preserve infrastructure columns (keys, partition, time).
+    * This validates the fix for the bug where derivations would drop necessary columns.
+    */
   @Test
   def testGroupByDerivationsPreserveInfrastructureColumns(): Unit = {
     lazy val spark: SparkSession =
@@ -1083,18 +1143,20 @@ class GroupByTest {
 
     // Create expected schema: infrastructure columns + derived columns ONLY (no original aggregations without wildcard)
     val expectedSchema = Set(
-      "user",                      // Key column
-      tableUtils.partitionColumn,  // Partition column (ds)
-      "total",                     // Derived column
-      "avg"                        // Derived column
+      "user", // Key column
+      tableUtils.partitionColumn, // Partition column (ds)
+      "total", // Derived column
+      "avg" // Derived column
     )
 
     // Verify schema matches exactly (Set comparison ensures exact match)
-    assertEquals(s"Output schema should match expected schema exactly. " +
-                 s"Expected: ${expectedSchema.mkString(", ")}, " +
-                 s"Actual: ${resultColumns.mkString(", ")}",
-                 expectedSchema,
-                 resultColumns)
+    assertEquals(
+      s"Output schema should match expected schema exactly. " +
+        s"Expected: ${expectedSchema.mkString(", ")}, " +
+        s"Actual: ${resultColumns.mkString(", ")}",
+      expectedSchema,
+      resultColumns
+    )
 
     println(s"✅ GroupBy derivations correctly preserved infrastructure columns:")
     println(s"   Columns: ${result.columns.mkString(", ")}")
