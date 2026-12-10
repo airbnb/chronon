@@ -30,7 +30,7 @@ import ai.chronon.spark.catalog.TableUtils
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
 import org.apache.spark.util.sketch.BloomFilter
 import org.slf4j.LoggerFactory
 
@@ -248,7 +248,14 @@ class GroupBy(val aggregations: Seq[api.Aggregation],
       .mapValues(sawtoothAggregator.finalizeSnapshot)
 
     // Preprocess for mutations: Add a ds of mutation ts column, collect sorted mutations by keys and ds of mutation.
-    val mutationDf = mutationDfFn()
+    val mutationDf = Option(mutationDfFn).map(fn => fn()).orNull
+    require(
+      mutationDf != null,
+      "Cannot run a TEMPORAL entity backfill because mutation data is unavailable. " +
+        "A TEMPORAL entity GroupBy requires a mutation source; for a JoinSource with an Entities left, " +
+        "the mutation rows must be enriched with the parent join output before point-in-time backfill. " +
+        "Use SNAPSHOT accuracy or provide an already enriched mutation table until mutation enrichment is supported."
+    )
     val mutationsTsIndex = mutationDf.schema.fieldIndex(Constants.MutationTimeColumn)
     val mTsIndex = mutationDf.schema.fieldIndex(Constants.TimeColumn)
     val mutationsReversalIndex = mutationDf.schema.fieldIndex(Constants.ReversalColumn)
@@ -573,31 +580,63 @@ object GroupBy {
     val mutationSources = groupByConf.sources.toScala.filter { source =>
       source.isSetEntities && source.getEntities.isSetMutationTable
     }
+    val entityLeftJoinName: Option[String] =
+      if (groupByConfOld.inferredAccuracy == api.Accuracy.TEMPORAL) {
+        groupByConfOld.sources.toScala.collectFirst {
+          case source if source.isSetJoinSource && source.getJoinSource.join.left.isSetEntities =>
+            source.getJoinSource.join.metaData.name
+        }
+      } else None
+
+    def entityLeftJoinBackfillError(detail: String, cause: Throwable = null): IllegalArgumentException =
+      new IllegalArgumentException(
+        s"Cannot point-in-time backfill TEMPORAL GroupBy '${groupByConfOld.metaData.name}' " +
+          s"from JoinSource '${entityLeftJoinName.get}' with an Entities left: $detail. " +
+          "replaceJoinSource materializes the enriched snapshot but does not enrich mutation rows. " +
+          "Use an already enriched mutation table or SNAPSHOT accuracy until mutation enrichment is supported.",
+        cause
+      )
     val mutationsColumnOrder = inputDf.columns ++ Constants.MutationFields.map(_.name)
 
     def mutationDfFn(): DataFrame = {
+      if (
+        groupByConf.inferredAccuracy == api.Accuracy.TEMPORAL &&
+        mutationSources.isEmpty &&
+        entityLeftJoinName.nonEmpty
+      ) {
+        throw entityLeftJoinBackfillError("the parent join's mutation source is not available")
+      }
       val df: DataFrame = if (groupByConf.inferredAccuracy == api.Accuracy.TEMPORAL && mutationSources.nonEmpty) {
-        val mutationDf = mutationSources
-          .map { ms =>
-            val partitionColumn = tableUtils.getPartitionColumn(ms.query)
-            val query = renderDataSourceQuery(
-              groupByConf,
-              ms,
-              groupByConf.getKeyColumns.toScala,
-              queryRange.shift(1),
-              tableUtils,
-              groupByConf.maxWindow,
-              groupByConf.inferredAccuracy,
-              partitionColumn = partitionColumn,
-              mutations = true
-            )
-            tableUtils.sqlWithDefaultPartitionColumn(query, partitionColumn)
+        val mutationDf =
+          try {
+            mutationSources
+              .map { ms =>
+                val partitionColumn = tableUtils.getPartitionColumn(ms.query)
+                val query = renderDataSourceQuery(
+                  groupByConf,
+                  ms,
+                  groupByConf.getKeyColumns.toScala,
+                  queryRange.shift(1),
+                  tableUtils,
+                  groupByConf.maxWindow,
+                  groupByConf.inferredAccuracy,
+                  partitionColumn = partitionColumn,
+                  mutations = true
+                )
+                tableUtils.sqlWithDefaultPartitionColumn(query, partitionColumn)
+              }
+              .reduce { (df1, df2) =>
+                val columns1 = df1.schema.fields.map(_.name)
+                df1.union(df2.selectExpr(columns1: _*))
+              }
+              .selectExpr(mutationsColumnOrder: _*)
+          } catch {
+            case e: AnalysisException if entityLeftJoinName.nonEmpty =>
+              throw entityLeftJoinBackfillError(
+                "the mutation query could not resolve one or more columns selected by the chained source",
+                e
+              )
           }
-          .reduce { (df1, df2) =>
-            val columns1 = df1.schema.fields.map(_.name)
-            df1.union(df2.selectExpr(columns1: _*))
-          }
-          .selectExpr(mutationsColumnOrder: _*)
         bloomMapOpt.map { mutationDf.filterBloom }.getOrElse { mutationDf }
       } else null
 

@@ -51,6 +51,7 @@ import org.apache.spark.sql.types.{
 import org.apache.spark.sql.{Encoders, Row, SparkSession}
 import org.junit.Assert._
 import org.junit.Test
+import org.scalatest.Assertions.intercept
 
 import scala.collection.mutable
 import scala.util.Random
@@ -695,6 +696,29 @@ class GroupByTest {
     assertEquals(joinSource.metaData.outputTable, newGroupBy.sources.get(0).table)
     assertEquals(joinSource.left.topic + Constants.TopicInvalidSuffix, newGroupBy.sources.get(0).topic)
     assertEquals(query, newGroupBy.sources.get(0).query)
+  }
+
+  @Test
+  def testTemporalEntitiesFailsWhenMutationDataIsUnavailable(): Unit = {
+    lazy val spark: SparkSession =
+      SparkSessionBuilder.build("GroupByTest" + "_" + Random.alphanumeric.take(6).mkString, local = true)
+    implicit val tableUtils = TableUtils(spark)
+    val schema = List(
+      Column("user", StringType, 10),
+      Column(Constants.TimeColumn, LongType, 100)
+    )
+    val inputDf = DataFrameGen.entities(spark, schema, count = 100, partitions = 2)
+    val groupBy = new GroupBy(
+      Seq(Builders.Aggregation(Operation.COUNT, "user", Seq(WindowUtils.Unbounded))),
+      Seq("user"),
+      inputDf,
+      mutationDfFn = () => null
+    )
+
+    val thrown = intercept[IllegalArgumentException] {
+      groupBy.temporalEntities(inputDf)
+    }
+    assertTrue(thrown.getMessage.contains("mutation data is unavailable"))
   }
 
   @Test
