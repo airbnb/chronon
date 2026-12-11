@@ -248,7 +248,11 @@ class GroupBy(val aggregations: Seq[api.Aggregation],
       .mapValues(sawtoothAggregator.finalizeSnapshot)
 
     // Preprocess for mutations: Add a ds of mutation ts column, collect sorted mutations by keys and ds of mutation.
-    val mutationDf = mutationDfFn()
+    val mutationDf = Option(mutationDfFn).map(_.apply()).orNull
+    require(
+      mutationDf != null,
+      "A TEMPORAL GroupBy on entities can't be backfilled point in time without mutation data, and none is available."
+    )
     val mutationsTsIndex = mutationDf.schema.fieldIndex(Constants.MutationTimeColumn)
     val mTsIndex = mutationDf.schema.fieldIndex(Constants.TimeColumn)
     val mutationsReversalIndex = mutationDf.schema.fieldIndex(Constants.ReversalColumn)
@@ -581,13 +585,15 @@ object GroupBy {
     // replaceJoinSource enriches only the snapshot of a chained entity source with the parent join's columns.
     // Its mutations stay the raw rows of the parent join's left, so a point-in-time backfill only works when
     // those raw rows already have every column that the GroupBy's query reads.
-    val hasChainedEntitySource = groupByConfOld.sources.toScala.exists { source =>
-      source.isSetJoinSource && source.getJoinSource.join.left.isSetEntities
+    val chainedEntityJoins = groupByConfOld.sources.toScala.collect {
+      case source if source.isSetJoinSource && source.getJoinSource.join.left.isSetEntities =>
+        source.getJoinSource.join.metaData.name
     }
+    val hasChainedEntitySource = chainedEntityJoins.nonEmpty
     val chainedEntityHint =
       if (hasChainedEntitySource)
-        " This GroupBy has a join source whose parent join has an entity left. Only the snapshot of such a source " +
-          "is enriched with the parent join's columns: the mutations are read from the left's mutation table as " +
+        s" This GroupBy has a join source whose parent join has an entity left (${chainedEntityJoins.mkString(", ")})." +
+          " Only the snapshot of such a source is enriched with the parent join's columns: the mutations are read from the left's mutation table as " +
           "they are. So the left needs a mutation table, and that table needs every column the join source's " +
           "query reads."
       else ""

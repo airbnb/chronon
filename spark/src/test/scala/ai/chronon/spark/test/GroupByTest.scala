@@ -814,10 +814,25 @@ class GroupByTest {
     val unresolved = backfillError("parent_join_with_mutations", mutationTable)
     assertTrue(unresolved, unresolved.contains("doesn't resolve on the mutation table"))
     assertTrue(unresolved, unresolved.contains("parent join has an entity left"))
+    assertTrue(unresolved, unresolved.contains("parent_join_with_mutations"))
 
     val missing = backfillError("parent_join_without_mutations", null)
     assertTrue(missing, missing.contains("needs a mutation table"))
     assertTrue(missing, missing.contains("parent join has an entity left"))
+    assertTrue(missing, missing.contains("parent_join_without_mutations"))
+
+    // a GroupBy that isn't built from a config has no mutations to read at all
+    val withoutMutations = new GroupBy(
+      Seq(Builders.Aggregation(operation = Operation.SUM, inputColumn = "review")),
+      Seq("vendor"),
+      snapshotDf
+    )
+    try {
+      withoutMutations.temporalEntities(queriesDf)
+      fail("a point-in-time backfill without mutation data should fail")
+    } catch {
+      case e: IllegalArgumentException => assertTrue(e.getMessage, e.getMessage.contains("without mutation data"))
+    }
   }
 
   @Test
