@@ -585,57 +585,70 @@ object GroupBy {
     // replaceJoinSource enriches only the snapshot of a chained entity source with the parent join's columns.
     // Its mutations stay the raw rows of the parent join's left, so a point-in-time backfill only works when
     // those raw rows already have every column that the GroupBy's query reads.
-    val chainedEntityJoins = groupByConfOld.sources.toScala.collect {
-      case source if source.isSetJoinSource && source.getJoinSource.join.left.isSetEntities =>
-        source.getJoinSource.join.metaData.name
-    }
-    val hasChainedEntitySource = chainedEntityJoins.nonEmpty
-    val chainedEntityHint =
-      if (hasChainedEntitySource)
-        s" This GroupBy has a join source whose parent join has an entity left (${chainedEntityJoins.mkString(", ")})." +
-          " Only the snapshot of such a source is enriched with the parent join's columns: the mutations are read from the left's mutation table as " +
-          "they are. So the left needs a mutation table, and that table needs every column the join source's " +
-          "query reads."
-      else ""
+    // The name of the parent join of each such source. replaceJoinSource keeps the order of the sources.
+    val chainedEntityJoins: Map[api.Source, String] = groupByConfOld.sources.toScala
+      .zip(groupByConf.sources.toScala)
+      .collect {
+        case (oldSource, source) if oldSource.isSetJoinSource && source.isSetEntities =>
+          source -> oldSource.getJoinSource.join.metaData.name
+      }
+      .toMap
+
+    def chainedEntityError(parentJoin: String, reason: String, cause: Throwable = null): IllegalArgumentException =
+      new IllegalArgumentException(
+        s"GroupBy ${groupByConf.metaData.name} can't be backfilled point in time: $reason " +
+          s"The source is a join source whose parent join, $parentJoin, has an entity left. Only the snapshot of " +
+          "such a source is enriched with the parent join's columns: its mutations are read from the left's " +
+          "mutation table as they are. So the left needs a mutation table, and that table needs every column " +
+          "the join source's query reads.",
+        cause
+      )
 
     def mutationDfFn(): DataFrame = {
+      // Each chained entity source needs its own mutations. Without this check, the mutations of the other
+      // sources would be applied, and the changes of this source would be left out of the backfill.
+      chainedEntityJoins.foreach {
+        case (source, parentJoin) =>
+          if (!source.getEntities.isSetMutationTable) {
+            throw chainedEntityError(parentJoin, "one of its sources has no mutation table.")
+          }
+      }
       if (groupByConf.inferredAccuracy != api.Accuracy.TEMPORAL || mutationSources.isEmpty) {
         throw new IllegalArgumentException(
           s"GroupBy ${groupByConf.metaData.name} can't be backfilled point in time: a TEMPORAL GroupBy on " +
-            s"entities needs a mutation table on its sources, and none is set.$chainedEntityHint")
+            "entities needs a mutation table on its sources, and none is set.")
       }
-      val df: DataFrame =
-        try {
-          val mutationDf = mutationSources
-            .map { ms =>
-              val partitionColumn = tableUtils.getPartitionColumn(ms.query)
-              val query = renderDataSourceQuery(
-                groupByConf,
-                ms,
-                groupByConf.getKeyColumns.toScala,
-                queryRange.shift(1),
-                tableUtils,
-                groupByConf.maxWindow,
-                groupByConf.inferredAccuracy,
-                partitionColumn = partitionColumn,
-                mutations = true
-              )
-              tableUtils.sqlWithDefaultPartitionColumn(query, partitionColumn)
-            }
-            .reduce { (df1, df2) =>
-              val columns1 = df1.schema.fields.map(_.name)
-              df1.union(df2.selectExpr(columns1: _*))
-            }
-            .selectExpr(mutationsColumnOrder: _*)
-          bloomMapOpt.map { mutationDf.filterBloom }.getOrElse { mutationDf }
-        } catch {
-          case e: AnalysisException if hasChainedEntitySource =>
-            throw new IllegalArgumentException(
-              s"GroupBy ${groupByConf.metaData.name} can't be backfilled point in time: its query doesn't " +
-                s"resolve on the mutation table.$chainedEntityHint Cause: ${e.getMessage}",
-              e
-            )
+      val mutationDf = mutationSources
+        .map { ms =>
+          val partitionColumn = tableUtils.getPartitionColumn(ms.query)
+          val query = renderDataSourceQuery(
+            groupByConf,
+            ms,
+            groupByConf.getKeyColumns.toScala,
+            queryRange.shift(1),
+            tableUtils,
+            groupByConf.maxWindow,
+            groupByConf.inferredAccuracy,
+            partitionColumn = partitionColumn,
+            mutations = true
+          )
+          try {
+            tableUtils.sqlWithDefaultPartitionColumn(query, partitionColumn)
+          } catch {
+            // only the query of a chained source gets the reason: any other failure keeps its own error
+            case e: AnalysisException if chainedEntityJoins.contains(ms) =>
+              throw chainedEntityError(
+                chainedEntityJoins(ms),
+                s"the query of one of its sources doesn't resolve on the mutation table (${e.getMessage}).",
+                e)
+          }
         }
+        .reduce { (df1, df2) =>
+          val columns1 = df1.schema.fields.map(_.name)
+          df1.union(df2.selectExpr(columns1: _*))
+        }
+        .selectExpr(mutationsColumnOrder: _*)
+      val df: DataFrame = bloomMapOpt.map { mutationDf.filterBloom }.getOrElse { mutationDf }
 
       if (showDf) {
         logger.info(s"printing mutation data for groupBy: ${groupByConf.metaData.name}")

@@ -780,8 +780,8 @@ class GroupByTest {
     mutationsDf.save(mutationTable)
     val queriesDf = DataFrameGen.events(spark, Seq(Column("vendor", StringType, 10)), 100, 7)
 
-    def backfillError(joinName: String, leftMutationTable: String): String = {
-      val parentJoin = Builders.Join(
+    def parentJoin(joinName: String, leftMutationTable: String): ai.chronon.api.Join = {
+      val join = Builders.Join(
         left = Builders.Source.entities(query = Builders.Query(),
                                         snapshotTable = snapshotTable,
                                         mutationTable = leftMutationTable,
@@ -792,34 +792,66 @@ class GroupByTest {
       // the parent join's output: the snapshot, with a column that the mutation table doesn't have
       snapshotDf
         .withColumn("enriched", org.apache.spark.sql.functions.lit(1L))
-        .save(parentJoin.metaData.outputTable)
-      val chainingGroupBy = Builders.GroupBy(
-        sources =
-          Seq(Builders.Source.joinSource(parentJoin, Builders.Query(selects = Builders.Selects("vendor", "enriched")))),
+        .save(join.metaData.outputTable)
+      join
+    }
+    val joinWithMutations = parentJoin("parent_join_with_mutations", mutationTable)
+    val joinWithoutMutations = parentJoin("parent_join_without_mutations", null)
+
+    // "enriched" as the parent join's column, which the mutation table doesn't have, or as a column it has
+    val joinColumn = Builders.Query(selects = Builders.Selects("vendor", "enriched"))
+    val leftColumn = Builders.Query(selects = Builders.Selects.exprs("vendor" -> "vendor", "enriched" -> "review"))
+
+    def backfillError(name: String, sources: Seq[Source]): Throwable = {
+      val groupByConf = Builders.GroupBy(
+        sources = sources,
         keyColumns = Seq("vendor"),
         aggregations = Seq(Builders.Aggregation(operation = Operation.SUM, inputColumn = "enriched")),
-        metaData = Builders.MetaData(name = s"${joinName}_chaining_gb", namespace = namespace),
+        metaData = Builders.MetaData(name = name, namespace = namespace),
         accuracy = ai.chronon.api.Accuracy.TEMPORAL
       )
-      val groupBy = GroupBy.from(chainingGroupBy, PartitionRange(ds, ds), tableUtils, computeDependency = false)
+      val groupBy = GroupBy.from(groupByConf, PartitionRange(ds, ds), tableUtils, computeDependency = false)
       try {
         groupBy.temporalEntities(queriesDf)
-        fail("a point-in-time backfill of a chained entity source should fail")
+        fail(s"the point-in-time backfill of $name should fail")
         null
       } catch {
-        case e: IllegalArgumentException => e.getMessage
+        case e: Exception => e
       }
     }
+    def assertChainedEntityError(error: Throwable, reason: String, parentJoinName: String): Unit = {
+      assertTrue(error.toString, error.isInstanceOf[IllegalArgumentException])
+      val message = error.getMessage
+      assertTrue(message, message.contains(reason))
+      assertTrue(message, message.contains(s"parent join, $parentJoinName, has an entity left"))
+    }
 
-    val unresolved = backfillError("parent_join_with_mutations", mutationTable)
-    assertTrue(unresolved, unresolved.contains("doesn't resolve on the mutation table"))
-    assertTrue(unresolved, unresolved.contains("parent join has an entity left"))
-    assertTrue(unresolved, unresolved.contains("parent_join_with_mutations"))
+    val unresolved = backfillError("unresolved_gb", Seq(Builders.Source.joinSource(joinWithMutations, joinColumn)))
+    assertChainedEntityError(unresolved, "doesn't resolve on the mutation table", "parent_join_with_mutations")
 
-    val missing = backfillError("parent_join_without_mutations", null)
-    assertTrue(missing, missing.contains("needs a mutation table"))
-    assertTrue(missing, missing.contains("parent join has an entity left"))
-    assertTrue(missing, missing.contains("parent_join_without_mutations"))
+    val missing = backfillError("missing_gb", Seq(Builders.Source.joinSource(joinWithoutMutations, joinColumn)))
+    assertChainedEntityError(missing, "has no mutation table", "parent_join_without_mutations")
+
+    // The mutations of another source don't make up for the ones that the chained source lacks:
+    // the backfill would apply the changes of the other source only.
+    val plainSource = Builders.Source.entities(query = leftColumn,
+                                               snapshotTable = snapshotTable,
+                                               mutationTable = mutationTable,
+                                               mutationTopic = "reviews_mutation_topic")
+    val mixed =
+      backfillError("mixed_gb", Seq(Builders.Source.joinSource(joinWithoutMutations, joinColumn), plainSource))
+    assertChainedEntityError(mixed, "has no mutation table", "parent_join_without_mutations")
+
+    // A failure on a source that isn't chained keeps its own error, and doesn't name the parent join of
+    // another source, whose query resolves on its mutation table.
+    val brokenPlainSource = Builders.Source.entities(query = joinColumn,
+                                                     snapshotTable = joinWithMutations.metaData.outputTable,
+                                                     mutationTable = mutationTable,
+                                                     mutationTopic = "reviews_mutation_topic")
+    val unrelated =
+      backfillError("unrelated_gb", Seq(Builders.Source.joinSource(joinWithMutations, leftColumn), brokenPlainSource))
+    assertTrue(unrelated.toString, unrelated.isInstanceOf[org.apache.spark.sql.AnalysisException])
+    assertFalse(unrelated.getMessage, unrelated.getMessage.contains("parent join"))
 
     // a GroupBy that isn't built from a config has no mutations to read at all
     val withoutMutations = new GroupBy(
