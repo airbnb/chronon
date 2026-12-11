@@ -760,6 +760,113 @@ class GroupByTest {
     assertEquals(0, diff.count())
   }
 
+  // A chained source on a parent join with an entity left gets the join's columns on its snapshot only.
+  // A point-in-time backfill has to say so, rather than fail on the raw mutation rows.
+  @Test
+  def testTemporalBackfillOfChainedEntitySourceFailsWithReason(): Unit = {
+    lazy val spark: SparkSession =
+      SparkSessionBuilder.build("GroupByTest" + "_" + Random.alphanumeric.take(6).mkString, local = true)
+    implicit val tableUtils = TableUtils(spark)
+    val namespace = "test_chained_entity_backfill"
+    tableUtils.createDatabase(namespace)
+    val today = tableUtils.partitionSpec.at(System.currentTimeMillis())
+    val ds = tableUtils.partitionSpec.minus(today, new Window(3, TimeUnit.DAYS))
+
+    val columns = Seq(Column("vendor", StringType, 10), Column("review", LongType, 10))
+    val (snapshotDf, mutationsDf) = DataFrameGen.mutations(spark, columns, 1000, 7, 0.2, 1, keyColumnName = "vendor")
+    val snapshotTable = s"$namespace.reviews_snapshot"
+    val mutationTable = s"$namespace.reviews_mutations"
+    snapshotDf.save(snapshotTable)
+    mutationsDf.save(mutationTable)
+    val queriesDf = DataFrameGen.events(spark, Seq(Column("vendor", StringType, 10)), 100, 7)
+
+    def parentJoin(joinName: String, leftMutationTable: String): ai.chronon.api.Join = {
+      val join = Builders.Join(
+        left = Builders.Source.entities(query = Builders.Query(),
+                                        snapshotTable = snapshotTable,
+                                        mutationTable = leftMutationTable,
+                                        mutationTopic = "reviews_mutation_topic"),
+        joinParts = Seq.empty,
+        metaData = Builders.MetaData(name = joinName, namespace = namespace, team = "chronon")
+      )
+      // the parent join's output: the snapshot, with a column that the mutation table doesn't have
+      snapshotDf
+        .withColumn("enriched", org.apache.spark.sql.functions.lit(1L))
+        .save(join.metaData.outputTable)
+      join
+    }
+    val joinWithMutations = parentJoin("parent_join_with_mutations", mutationTable)
+    val joinWithoutMutations = parentJoin("parent_join_without_mutations", null)
+
+    // "enriched" as the parent join's column, which the mutation table doesn't have, or as a column it has
+    val joinColumn = Builders.Query(selects = Builders.Selects("vendor", "enriched"))
+    val leftColumn = Builders.Query(selects = Builders.Selects.exprs("vendor" -> "vendor", "enriched" -> "review"))
+
+    def backfillError(name: String, sources: Seq[Source]): Throwable = {
+      val groupByConf = Builders.GroupBy(
+        sources = sources,
+        keyColumns = Seq("vendor"),
+        aggregations = Seq(Builders.Aggregation(operation = Operation.SUM, inputColumn = "enriched")),
+        metaData = Builders.MetaData(name = name, namespace = namespace),
+        accuracy = ai.chronon.api.Accuracy.TEMPORAL
+      )
+      val groupBy = GroupBy.from(groupByConf, PartitionRange(ds, ds), tableUtils, computeDependency = false)
+      try {
+        groupBy.temporalEntities(queriesDf)
+        fail(s"the point-in-time backfill of $name should fail")
+        null
+      } catch {
+        case e: Exception => e
+      }
+    }
+    def assertChainedEntityError(error: Throwable, reason: String, parentJoinName: String): Unit = {
+      assertTrue(error.toString, error.isInstanceOf[IllegalArgumentException])
+      val message = error.getMessage
+      assertTrue(message, message.contains(reason))
+      assertTrue(message, message.contains(s"parent join, $parentJoinName, has an entity left"))
+    }
+
+    val unresolved = backfillError("unresolved_gb", Seq(Builders.Source.joinSource(joinWithMutations, joinColumn)))
+    assertChainedEntityError(unresolved, "doesn't resolve on the mutation table", "parent_join_with_mutations")
+
+    val missing = backfillError("missing_gb", Seq(Builders.Source.joinSource(joinWithoutMutations, joinColumn)))
+    assertChainedEntityError(missing, "has no mutation table", "parent_join_without_mutations")
+
+    // The mutations of another source don't make up for the ones that the chained source lacks:
+    // the backfill would apply the changes of the other source only.
+    val plainSource = Builders.Source.entities(query = leftColumn,
+                                               snapshotTable = snapshotTable,
+                                               mutationTable = mutationTable,
+                                               mutationTopic = "reviews_mutation_topic")
+    val mixed =
+      backfillError("mixed_gb", Seq(Builders.Source.joinSource(joinWithoutMutations, joinColumn), plainSource))
+    assertChainedEntityError(mixed, "has no mutation table", "parent_join_without_mutations")
+
+    // A failure on a source that isn't chained keeps its own error, and doesn't name the parent join of
+    // another source, whose query resolves on its mutation table.
+    val brokenPlainSource = Builders.Source.entities(query = joinColumn,
+                                                     snapshotTable = joinWithMutations.metaData.outputTable,
+                                                     mutationTable = mutationTable,
+                                                     mutationTopic = "reviews_mutation_topic")
+    val unrelated =
+      backfillError("unrelated_gb", Seq(Builders.Source.joinSource(joinWithMutations, leftColumn), brokenPlainSource))
+    assertTrue(unrelated.toString, unrelated.isInstanceOf[org.apache.spark.sql.AnalysisException])
+    assertFalse(unrelated.getMessage, unrelated.getMessage.contains("parent join"))
+
+    // a GroupBy that isn't built from a config has no mutations to read at all
+    val withoutMutations = new GroupBy(
+      Seq(Builders.Aggregation(operation = Operation.SUM, inputColumn = "review")),
+      Seq("vendor"),
+      snapshotDf
+    )
+    try {
+      withoutMutations.temporalEntities(queriesDf)
+      fail("a point-in-time backfill without mutation data should fail")
+    } catch {
+      case e: IllegalArgumentException => assertTrue(e.getMessage, e.getMessage.contains("without mutation data"))
+    }
+  }
+
   @Test
   def testDescriptiveStats(): Unit = {
     lazy val spark: SparkSession =
@@ -1022,9 +1129,9 @@ class GroupByTest {
   }
 
   /**
-   * Test that GroupBy derivations without wildcards preserve infrastructure columns (keys, partition, time).
-   * This validates the fix for the bug where derivations would drop necessary columns.
-   */
+    * Test that GroupBy derivations without wildcards preserve infrastructure columns (keys, partition, time).
+    * This validates the fix for the bug where derivations would drop necessary columns.
+    */
   @Test
   def testGroupByDerivationsPreserveInfrastructureColumns(): Unit = {
     lazy val spark: SparkSession =
@@ -1083,18 +1190,20 @@ class GroupByTest {
 
     // Create expected schema: infrastructure columns + derived columns ONLY (no original aggregations without wildcard)
     val expectedSchema = Set(
-      "user",                      // Key column
-      tableUtils.partitionColumn,  // Partition column (ds)
-      "total",                     // Derived column
-      "avg"                        // Derived column
+      "user", // Key column
+      tableUtils.partitionColumn, // Partition column (ds)
+      "total", // Derived column
+      "avg" // Derived column
     )
 
     // Verify schema matches exactly (Set comparison ensures exact match)
-    assertEquals(s"Output schema should match expected schema exactly. " +
-                 s"Expected: ${expectedSchema.mkString(", ")}, " +
-                 s"Actual: ${resultColumns.mkString(", ")}",
-                 expectedSchema,
-                 resultColumns)
+    assertEquals(
+      s"Output schema should match expected schema exactly. " +
+        s"Expected: ${expectedSchema.mkString(", ")}, " +
+        s"Actual: ${resultColumns.mkString(", ")}",
+      expectedSchema,
+      resultColumns
+    )
 
     println(s"✅ GroupBy derivations correctly preserved infrastructure columns:")
     println(s"   Columns: ${result.columns.mkString(", ")}")
