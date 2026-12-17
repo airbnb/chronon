@@ -307,3 +307,46 @@ def test_split_date_range():
 
     result = run.split_date_range(start_date, end_date, parallelism)
     assert result == expected_result
+
+
+@pytest.fixture
+def isolated_env(monkeypatch):
+    """Give each test a private copy of os.environ so set_runtime_env() writes don't leak between tests."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+
+
+def _write_group_by(tmp_path, extra):
+    repo = tmp_path / "repo"
+    conf_dir = repo / "production" / "group_bys" / "sample_team"
+    conf_dir.mkdir(parents=True)
+    (repo / "teams.json").write_text(json.dumps({"default": {}, "sample_team": {}}))
+    conf = {"metaData": {"name": "sample_team.test_gb.v1"}, **extra}
+    (conf_dir / "test_gb.v1").write_text(json.dumps(conf))
+    return str(repo), "production/group_bys/sample_team/test_gb.v1"
+
+
+def _args(parser, repo, conf, mode="backfill", *extra):
+    return parser.parse_args(["--repo", repo, "--conf", conf, "--mode", mode, *extra])
+
+
+@pytest.mark.parametrize("extra", [{}, {"backfillStartDate": None}])
+def test_group_by_backfill_missing_start_date_fails_fast(tmp_path, parser, isolated_env, extra):
+    repo, conf = _write_group_by(tmp_path, extra)
+    with pytest.raises(ValueError, match="Set backfill_start_date"):
+        run.set_runtime_env(_args(parser, repo, conf))
+
+
+def test_group_by_backfill_with_start_date_passes(tmp_path, parser, isolated_env):
+    repo, conf = _write_group_by(tmp_path, {"backfillStartDate": "2026-01-01"})
+    run.set_runtime_env(_args(parser, repo, conf))
+
+
+@pytest.mark.parametrize("mode", ["upload", "fetch"])
+def test_other_modes_skip_start_date_check(tmp_path, parser, isolated_env, mode):
+    repo, conf = _write_group_by(tmp_path, {})
+    run.set_runtime_env(_args(parser, repo, conf, mode))
+
+
+def test_sub_help_skips_start_date_check(tmp_path, parser, isolated_env):
+    repo, conf = _write_group_by(tmp_path, {})
+    run.set_runtime_env(_args(parser, repo, conf, "backfill", "--sub-help", "true"))
