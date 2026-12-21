@@ -104,6 +104,19 @@ def test_pretty_operation_str(sum_op, min_op):
     assert group_by.op_to_str(min_op) == "min"
 
 
+@pytest.mark.parametrize(
+    "filename, expected_team",
+    [("<ipython-input-1>", None), ("group_bys/payments/purchases.py", "payments")],
+)
+def test_group_by_caller_team(filename, expected_team):
+    source = event_source("purchases")
+    aggregation = Aggregation(input_column="cnt", operation=Operation.SUM)
+    # Execute the same definition with the filename a notebook or a module would supply.
+    definition = compile("GroupBy(source, ['subject'], [aggregation])", filename, "eval")
+    gb = eval(definition, {"GroupBy": GroupBy, "source": source, "aggregation": aggregation})
+    assert gb.metaData.team == expected_team
+
+
 def test_select():
     """
     Test select builder
