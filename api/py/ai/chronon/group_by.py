@@ -618,8 +618,9 @@ def GroupBy(
     deps = [dep for src in sources for dep in utils.get_dependencies(src, dependencies, lag=lag)]
 
     kwargs.update({"lag": lag})
-    # get caller's filename to assign team
-    team = inspect.stack()[1].filename.split("/")[-2]
+    # Interactive callers can have a filename with no team directory.
+    filename = inspect.stack()[1].filename
+    team = filename.rsplit("/", 2)[-2] if "/" in filename else None
 
     column_tags = {}
     if aggregations:
