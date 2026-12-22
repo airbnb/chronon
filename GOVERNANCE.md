@@ -152,7 +152,7 @@ If a PR is merged under the “minor change” process, but the on-call determin
 
 ## Proposed Re-architectures and Directional Changes
 
-Large re-architectures begin with a CHIP, which is the most important part of the process, where the overall vision and design is layed out. The CHIP itself follows an approval process identical to a major code change.
+Large re-architectures begin with a CHIP, which is the most important part of the process, where the overall vision and design is laid out. The CHIP itself follows an approval process identical to a major code change.
 
 Once the CHIP is approved, the PRs that comprise the change follow the normal  approval processes in line with their status as either major or minor.
 

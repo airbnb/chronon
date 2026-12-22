@@ -3,7 +3,7 @@
 A StagingQuery can be used to express free form ETL (including SQL joins/group by) within Chronon. They are typically used
 to express more complex logic that won't fit into the simple `query` facility provided by the source. However this logic can't be used to produce features that are updated in realtime. They can only be refreshed in batch mode.
 
-One common use case for staging query is to prepare the `left` side of the join (see the [Join](./Join.md) documentation if you're unsure what this is). Because the left side needs to provide all of the primary keys used across all of the `GroupBy`s within the `Join`, sometimes you need to join a few tables together to get all the keys and the relevants timestamps side by side.
+One common use case for staging query is to prepare the `left` side of the join (see the [Join](./Join.md) documentation if you're unsure what this is). Because the left side needs to provide all of the primary keys used across all of the `GroupBy`s within the `Join`, sometimes you need to join a few tables together to get all the keys and the relevant timestamps side by side.
 
 For example, let's say we were using a theoretical `fct_purchases` table as the left side of our join, however, we need a couple additional fields such as `user_type`, `user_country` and `email` that we can get by joining to a `dim_users` table.
 

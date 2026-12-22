@@ -74,7 +74,7 @@ These jobs are managed by airflow pipelines (see [Orchestration](../setup/Orches
 
 ## Source in Join
 
-`left` source is the driver for feature backfills. **It only matters for offline backfilling and is not used in serving.** In online serving the fetcher takes a list of primary keys to fetch feature values for, which resembles the `left` source, however, it does not require a timestamp (becasue the online Fetcher always assumes that you want the most up to date feature values, i.e. timestamp=now).
+`left` source is the driver for feature backfills. **It only matters for offline backfilling and is not used in serving.** In online serving the fetcher takes a list of primary keys to fetch feature values for, which resembles the `left` source, however, it does not require a timestamp (because the online Fetcher always assumes that you want the most up to date feature values, i.e. timestamp=now).
 
 In the above example, the left source is an `EventSource`, however, in some cases it can also be an `EntitySource`. In both cases, however, it will never be streaming. This is because streaming is a strictly online concept (realtime updates to the KV store), whereas the `left` source is only ever used to drive offline backfills.
 
