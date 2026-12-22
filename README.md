@@ -357,7 +357,7 @@ This job will take the primary key(s) and timestamps from the log table (`defaul
 It produces two output tables:
 
 1. `default.quickstart_training_set_v2_consistency`: A human readable table that you can query to see the results of the consistency checks.
-   1. You can enter a sql shell by running `spark-sql` from your docker bash sesion, then query the table.
+   1. You can enter a sql shell by running `spark-sql` from your docker bash session, then query the table.
    2.  Note that it has many columns (multiple metrics per feature), so you might want to run a `DESC default.quickstart_training_set_v2_consistency` first, then select a few columns that you care about to query.
 2. `default.quickstart_training_set_v2_consistency_upload`: A list of KV bytes that is uploaded to the online KV store, that can be used to power online data quality monitoring flows. Not meant to be human readable.
 

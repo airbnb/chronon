@@ -81,7 +81,7 @@ We support arbitrarily large windows with `HOURS`-ly or `DAYS`-ly granularity. C
 events into a hop, a **fixed** time-interval. So a 1hr window with a 10 minute hops will divide the window into 6 hops
 that are fixed. At `2:27pm` the hops go from `1:20 . 1:30 . 1:40 . 1:50 . 2:00 . 2:10 . 2:20`. Effectively the
 aggregation range is `1:20 - 2:20`. Which is a 1 hour window but misses all the events between `2:20` and `2:27` and is
-hence stale - missing most recent events. This is not accepable for machine learning use-cases.
+hence stale - missing most recent events. This is not acceptable for machine learning use-cases.
 
 **Sawtooth Windows** - union of sliding and hopping windows. So we get the benefit of constant (low) memory usage of
 hopping windows without the loss of most recent events. Sawtooth windows will have variable window interval size - and
