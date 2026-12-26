@@ -249,7 +249,7 @@ We can perform what is called a Broadcast Hash Join
 
 ## Still not fast enough
 
-The assumption that we can fit queries in memory is based on the fact that most use-cases don't tend to have enough labeled data to train with in the first place. There is a class of very impactful models that this is not true for - search ranking & recommendation systems. We recieve a label as soon as a user decides to click or spend time on the recommended item. For search use-cases, the labelled training data can be as large as all the searches on the platform.
+The assumption that we can fit queries in memory is based on the fact that most use-cases don't tend to have enough labeled data to train with in the first place. There is a class of very impactful models that this is not true for - search ranking & recommendation systems. We receive a label as soon as a user decides to click or spend time on the recommended item. For search use-cases, the labelled training data can be as large as all the searches on the platform.
 
 So to really support ranking/recommendation scale we need to build for a case where both queries and views can't fit in memory. But instead of always piling on tough constraints, lets relax the window constraint and see if that can help.
 
