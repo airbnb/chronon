@@ -236,6 +236,19 @@ def download_jar(
     return jar_path
 
 
+def validate_backfill_start_date(conf_json, conf_type, mode, sub_help):
+    """
+    Fail fast, before Spark is launched, when a GroupBy backfill has no backfillStartDate.
+    Mirrors the check in GroupBy.scala, which otherwise only fires after Spark has started.
+    """
+    if conf_type != "group_bys" or mode != "backfill" or sub_help:
+        return
+    if conf_json.get("backfillStartDate") is None:
+        name = conf_json.get("metaData", {}).get("name", "<unknown>")
+        hint = "Set backfill_start_date in the GroupBy definition and recompile it."
+        raise ValueError(f"Cannot backfill {name}.\n{hint}")
+
+
 def set_runtime_env(args):
     """
     Setting the runtime environment variables.
@@ -294,6 +307,7 @@ def set_runtime_env(args):
                 if os.path.isfile(conf_path):
                     with open(conf_path, "r") as conf_file:
                         conf_json = json.load(conf_file)
+                    validate_backfill_start_date(conf_json, conf_type, effective_mode, args.sub_help)
                     environment["conf_env"] = conf_json.get("metaData").get("modeToEnvMap", {}).get(effective_mode, {})
                     # Load additional args used on backfill.
                     if custom_json(conf_json) and effective_mode in {
